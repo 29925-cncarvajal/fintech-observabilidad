@@ -7,10 +7,11 @@ Endpoints:
   GET  /api/pagos/mios   -> pagos del usuario actual  (roles: admin, cliente)
   GET  /api/error        -> simula un fallo interno (HTTP 500)   (requiere token)
   GET  /api/lento        -> simula degradación (latencia 2-3 s)   (requiere token)
-  GET  /health           -> healthcheck (público)
+  GET  /health           -> healthcheck (público, incluye la conexión a PostgreSQL)
   GET  /metrics          -> métricas Prometheus (público, solo red interna)
+
+Persistencia: tabla "pagos" en PostgreSQL.
 """
-import datetime as dt
 import logging
 import os
 import random
@@ -21,6 +22,9 @@ from functools import wraps
 
 import jwt
 import requests
+from psycopg.conninfo import make_conninfo
+from psycopg.rows import dict_row
+from psycopg_pool import ConnectionPool
 from flask import Flask, Response, g, jsonify, request
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
 
@@ -50,6 +54,7 @@ AUTH_REJECTIONS = Counter(
     "auth_token_rejections_total", "Tokens rechazados por la API", ["service", "reason"]
 )
 PAYMENTS = Counter("payments_created_total", "Pagos creados", ["service"])
+DB_ERRORS = Counter("db_errors_total", "Errores al consultar la base de datos", ["service"])
 
 
 @app.before_request
@@ -142,29 +147,62 @@ def require_auth(*roles):
     return decorator
 
 
-# ---------------------------------------------------------------- Datos demo
-_PAYMENTS = [
-    {"id": "pay_001", "usuario": "cliente", "monto": 150000, "moneda": "COP", "estado": "aprobado"},
-    {"id": "pay_002", "usuario": "cliente", "monto": 89900, "moneda": "COP", "estado": "aprobado"},
-    {"id": "pay_003", "usuario": "otro", "monto": 1200000, "moneda": "COP", "estado": "pendiente"},
-]
-_payments_lock = threading.Lock()
+# ---------------------------------------------------------------- Base de datos
+DB_CONNINFO = make_conninfo(
+    host=os.getenv("DB_HOST", "postgres"),
+    port=os.getenv("DB_PORT", "5432"),
+    dbname=os.getenv("POSTGRES_DB", "fintech"),
+    user=os.getenv("POSTGRES_USER", "fintech"),
+    password=os.getenv("POSTGRES_PASSWORD", ""),
+    connect_timeout=3,
+)
+# El pool se abre sin bloquear: si PostgreSQL tarda en arrancar, reintenta en segundo plano.
+pool = ConnectionPool(DB_CONNINFO, min_size=1, max_size=8, open=True, kwargs={"row_factory": dict_row})
+
+
+def db():
+    """Devuelve una conexión del pool (hace commit al salir del bloque with)."""
+    return pool.connection(timeout=5)
+
+
+def _serializar(p: dict) -> dict:
+    return {
+        "id": p["id"],
+        "usuario": p["usuario"],
+        "monto": float(p["monto"]),
+        "moneda": p["moneda"].strip(),
+        "estado": p["estado"],
+        "fecha": p["fecha"].isoformat(),
+    }
+
+
+@app.errorhandler(Exception)
+def _db_or_unexpected_error(exc):
+    from werkzeug.exceptions import HTTPException
+    if isinstance(exc, HTTPException):
+        return exc
+    DB_ERRORS.labels(SERVICE_NAME).inc()
+    log.error("Error inesperado: %s", exc)
+    return _error(503, "Servicio no disponible temporalmente")
 
 
 # ---------------------------------------------------------------- Endpoints
 @app.get("/api/pagos")
 @require_auth("admin")
 def listar_pagos():
-    with _payments_lock:
-        return jsonify(pagos=list(_PAYMENTS), solicitado_por=g.user["sub"])
+    with db() as conn:
+        rows = conn.execute("SELECT * FROM pagos ORDER BY fecha DESC LIMIT 200").fetchall()
+    return jsonify(pagos=[_serializar(r) for r in rows], solicitado_por=g.user["sub"])
 
 
 @app.get("/api/pagos/mios")
 @require_auth("admin", "cliente")
 def mis_pagos():
-    with _payments_lock:
-        mios = [p for p in _PAYMENTS if p["usuario"] == g.user["sub"]]
-    return jsonify(pagos=mios, usuario=g.user["sub"])
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT * FROM pagos WHERE usuario = %s ORDER BY fecha DESC", (g.user["sub"],)
+        ).fetchall()
+    return jsonify(pagos=[_serializar(r) for r in rows], usuario=g.user["sub"])
 
 
 @app.post("/api/pagos")
@@ -177,18 +215,15 @@ def crear_pago():
         monto = 0
     if monto <= 0:
         return _error(400, "El campo 'monto' debe ser un número mayor que 0")
-    pago = {
-        "id": f"pay_{uuid.uuid4().hex[:8]}",
-        "usuario": g.user["sub"],
-        "monto": monto,
-        "moneda": data.get("moneda", "COP"),
-        "estado": "aprobado",
-        "fecha": dt.datetime.now(dt.timezone.utc).isoformat(),
-    }
-    with _payments_lock:
-        _PAYMENTS.append(pago)
+    moneda = str(data.get("moneda", "COP")).upper()[:3]
+    with db() as conn:
+        row = conn.execute(
+            """INSERT INTO pagos (id, usuario, monto, moneda, estado)
+               VALUES (%s, %s, %s, %s, 'aprobado') RETURNING *""",
+            (f"pay_{uuid.uuid4().hex[:8]}", g.user["sub"], monto, moneda),
+        ).fetchone()
     PAYMENTS.labels(SERVICE_NAME).inc()
-    return jsonify(pago), 201
+    return jsonify(_serializar(row)), 201
 
 
 @app.get("/api/error")
@@ -208,7 +243,12 @@ def respuesta_lenta():
 
 @app.get("/health")
 def health():
-    return jsonify(status="ok", service=SERVICE_NAME)
+    try:
+        with db() as conn:
+            conn.execute("SELECT 1")
+        return jsonify(status="ok", service=SERVICE_NAME, database="ok")
+    except Exception:  # noqa: BLE001
+        return jsonify(status="degradado", service=SERVICE_NAME, database="error"), 503
 
 
 @app.get("/metrics")

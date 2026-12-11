@@ -1,6 +1,6 @@
 # Fintech: sistema distribuido con identidad JWT y alertas automáticas
 
-Servicio de Identidad propio con **JWT firmado RS256** que protege una **API de Transacciones**. Las métricas se recolectan con **Prometheus**, se muestran en **Grafana** y los incidentes críticos llegan automáticamente a un **grupo de Telegram**. Todo corre con **Docker Compose en una instancia Amazon EC2**.
+Servicio de Identidad propio con **JWT firmado RS256** que protege una **API de Transacciones**. Los usuarios, los intentos de login y los pagos se guardan en **PostgreSQL**. Las métricas se recolectan con **Prometheus**, se muestran en **Grafana** y los incidentes críticos llegan automáticamente a un **grupo de Telegram**. Todo corre con **Docker Compose en una instancia Amazon EC2**.
 
 ## Arquitectura
 
@@ -12,6 +12,8 @@ flowchart LR
     A -- "2. access_token (JWT)" --> U
     U -- "3. Authorization: Bearer JWT" --> T[transactions-api :5001<br/>valida firma, exp y rol]
     T -. "llave pública (una vez)" .-> A
+    A -- "usuarios, intentos_login" --> DB[(PostgreSQL :5432<br/>solo interno)]
+    T -- "pagos" --> DB
     P[(Prometheus :9090<br/>solo interno)] -- "scrape /metrics cada 5 s" --> A
     P -- "scrape /metrics cada 5 s" --> T
     G[Grafana :3000<br/>dashboard + alerting] -- consulta PromQL --> P
@@ -20,9 +22,10 @@ flowchart LR
 
 | Componente | Puerto | Expuesto en el Security Group |
 |---|---|---|
-| auth-service (Flask + Gunicorn) | 5000 | Sí |
-| transactions-api (Flask + Gunicorn) | 5001 | Sí |
-| Grafana OSS 11 | 3000 | Sí |
+| auth-service (Flask + Gunicorn) | 5000 | Sí, solo para **tu IP** |
+| transactions-api (Flask + Gunicorn) | 5001 | Sí, solo para **tu IP** |
+| Grafana OSS 11 | 3000 | Sí, solo para **tu IP** |
+| PostgreSQL 16 | 5432 | **No** (solo red interna de Docker) |
 | Prometheus | 9090 | **No** (solo `127.0.0.1`, se accede por túnel SSH) |
 | SSH | 22 | Solo desde **tu IP** |
 
@@ -39,7 +42,27 @@ flowchart LR
 - **403**: el token es válido pero el rol no alcanza.
 - El algoritmo está fijado en `RS256`, lo que evita ataques con `alg=none` o con confusión de algoritmo.
 
-Usuarios de demo: `admin` (rol admin) y `cliente` (rol cliente). Sus contraseñas se definen en `.env`.
+Usuarios de demo: `admin` (rol admin) y `cliente` (rol cliente). Sus contraseñas se definen en `.env`; al arrancar, auth-service las guarda en la base **solo como hash** (scrypt).
+
+## Base de datos (PostgreSQL)
+
+Corre como un contenedor más dentro de la EC2 (`postgres:16-alpine`). No se publica ningún puerto: solo la alcanzan auth-service y transactions-api por la red interna de Docker. El esquema está en `db/init.sql` y se crea automáticamente la primera vez.
+
+| Tabla | Servicio | Contenido |
+|---|---|---|
+| `usuarios` | auth-service | usuario, hash de la contraseña, rol (`admin`/`cliente`), nombre, activo |
+| `intentos_login` | auth-service | auditoría de cada login: usuario, IP, éxito o fallo, motivo, fecha (sirve de evidencia del ataque de fuerza bruta) |
+| `pagos` | transactions-api | id, usuario, monto, moneda, estado, fecha |
+
+- Las consultas usan parámetros (`%s`), no concatenación de texto, así que no hay inyección SQL.
+- Si la base se cae, los servicios responden **503** y `/health` muestra `"database": "error"`. Cuando vuelve, se reconectan solos.
+- Consultar la base desde la EC2:
+  ```bash
+  docker compose exec postgres psql -U fintech -d fintech -c "SELECT * FROM usuarios;"
+  docker compose exec postgres psql -U fintech -d fintech -c "SELECT username, ip, exitoso, motivo, fecha FROM intentos_login ORDER BY fecha DESC LIMIT 20;"
+  docker compose exec postgres psql -U fintech -d fintech -c "SELECT * FROM pagos ORDER BY fecha DESC;"
+  ```
+- Para borrar todos los datos y empezar de cero: `docker compose down -v && docker compose up -d`.
 
 **Métricas** (`/metrics`, formato Prometheus): `http_requests_total{service,method,endpoint,status}`, `http_request_duration_seconds` (histograma), `auth_login_failures_total` y `auth_token_rejections_total{reason}`.
 
@@ -75,11 +98,11 @@ Se evalúan cada 10 s y van al contact point `telegram-sre` mediante la notifica
    | Tipo | Puerto | Origen |
    |---|---|---|
    | SSH | 22 | My IP |
-   | Custom TCP | 3000 | My IP (o 0.0.0.0/0 para la defensa) |
-   | Custom TCP | 5000 | My IP (o 0.0.0.0/0) |
-   | Custom TCP | 5001 | My IP (o 0.0.0.0/0) |
+   | Custom TCP | 3000 | My IP |
+   | Custom TCP | 5000 | My IP |
+   | Custom TCP | 5001 | My IP |
 
-   No abras el puerto 9090 (Prometheus).
+   No abras los puertos 9090 (Prometheus) ni 5432 (PostgreSQL). Si cambias de red (por ejemplo, el día de la defensa en la universidad), vuelve a elegir "My IP" en estas reglas.
 3. Lanza la instancia y copia su **IP pública**.
 
 ### 3. Desplegar
@@ -87,10 +110,10 @@ Se evalúan cada 10 s y van al contact point `telegram-sre` mediante la notifica
 ssh -i mi-llave.pem ubuntu@<IP_PUBLICA>
 git clone https://github.com/<tu-usuario>/<tu-repo>.git fintech && cd fintech
 bash scripts/setup-ec2.sh      # instala Docker y crea .env; la primera vez se detiene
-nano .env                      # pon las claves, TELEGRAM_BOT_TOKEN y TELEGRAM_CHAT_ID
-bash scripts/setup-ec2.sh      # genera las llaves RSA y levanta los 4 contenedores
+nano .env                      # pon las claves (incluida POSTGRES_PASSWORD), TELEGRAM_BOT_TOKEN y TELEGRAM_CHAT_ID
+bash scripts/setup-ec2.sh      # genera las llaves RSA y levanta los 5 contenedores
 ```
-Para verificar: `curl http://localhost:5000/health` y `curl http://localhost:5001/health`. Grafana queda en `http://<IP_PUBLICA>:3000`.
+Para verificar: `curl http://localhost:5000/health` y `curl http://localhost:5001/health`. Ambos deben responder `"database": "ok"`. Grafana queda en `http://<IP_PUBLICA>:3000`.
 
 Para ver Prometheus sin exponerlo: `ssh -i mi-llave.pem -L 9090:localhost:9090 ubuntu@<IP>` y abre `http://localhost:9090/targets` (los dos servicios deben aparecer **UP**).
 
@@ -118,7 +141,8 @@ Escenarios sueltos: `normal`, `seguridad`, `operativo` y `latencia`.
 
 ### 6. Evidencias para el informe (checklist)
 - [ ] Instancia EC2 corriendo y reglas del Security Group
-- [ ] `docker compose ps` con los 4 contenedores *Up*
+- [ ] `docker compose ps` con los 5 contenedores *Up* (incluido `postgres` como *healthy*)
+- [ ] Consulta a la base: tablas `usuarios` (contraseñas en hash), `pagos` y `intentos_login` con los intentos fallidos del ataque
 - [ ] Prometheus `/targets` en UP
 - [ ] Dashboard de Grafana con datos durante la simulación
 - [ ] Contact point de Telegram con el Test recibido
@@ -128,7 +152,7 @@ Escenarios sueltos: `normal`, `seguridad`, `operativo` y `latencia`.
 - [ ] Salida del script de simulación en la terminal
 
 ## Seguridad del repositorio
-- Los secretos (token de Telegram, contraseñas, llaves RSA) viven solo en `.env` y `keys/`, que están en `.gitignore`.
+- Los secretos (token de Telegram, contraseñas de usuarios y de PostgreSQL, llaves RSA) viven solo en `.env` y `keys/`, que están en `.gitignore`.
 - `.env.example` documenta las variables con valores ficticios.
 - Antes de cada push conviene revisar con `git status`. Si `.env` o `keys/` aparecen, **no hagas commit**.
 
@@ -136,6 +160,7 @@ Escenarios sueltos: `normal`, `seguridad`, `operativo` y `latencia`.
 ```
 ├── auth-service/            # Servicio de Identidad (Flask, JWT RS256)
 ├── transactions-api/        # API protegida (Flask)
+├── db/init.sql              # esquema de PostgreSQL (usuarios, intentos_login, pagos)
 ├── prometheus/prometheus.yml
 ├── grafana/provisioning/    # datasource, dashboard, contact point, plantilla, política y reglas
 ├── scripts/
@@ -151,6 +176,7 @@ Escenarios sueltos: `normal`, `seguridad`, `operativo` y `latencia`.
 ```bash
 docker compose logs -f grafana          # ver si hay errores enviando a Telegram
 docker compose logs -f transactions-api
+docker compose exec postgres psql -U fintech -d fintech   # consola SQL
 docker compose restart grafana          # después de cambiar .env
 docker compose down                     # apagar (apaga también la EC2 para no gastar créditos)
 ```

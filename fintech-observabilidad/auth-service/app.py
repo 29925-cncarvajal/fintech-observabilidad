@@ -6,8 +6,12 @@ Endpoints:
   GET  /auth/verify       -> valida un JWT (header Authorization: Bearer <token>)
   GET  /auth/public-key   -> llave pública PEM para que otros servicios validen la firma
   GET  /.well-known/jwks.json -> la misma llave en formato JWKS
-  GET  /health            -> healthcheck
+  GET  /health            -> healthcheck (incluye la conexión a PostgreSQL)
   GET  /metrics           -> métricas Prometheus
+
+Persistencia (PostgreSQL):
+  usuarios        -> usuarios, rol y hash de la contraseña
+  intentos_login  -> auditoría de cada intento de login (exitoso o fallido)
 """
 import base64
 import datetime as dt
@@ -17,6 +21,9 @@ import time
 import uuid
 
 import jwt
+import psycopg
+from psycopg.conninfo import make_conninfo
+from psycopg_pool import ConnectionPool
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from flask import Flask, Response, g, jsonify, request
@@ -49,6 +56,7 @@ LATENCY = Histogram(
 LOGIN_FAILURES = Counter(
     "auth_login_failures_total", "Intentos de login fallidos", ["service", "username"]
 )
+DB_ERRORS = Counter("db_errors_total", "Errores al consultar la base de datos", ["service"])
 
 
 @app.before_request
@@ -92,20 +100,72 @@ def _b64url_uint(n: int) -> str:
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
 
 
-# ---------------------------------------------------------------- Usuarios demo
-# Las contraseñas vienen de variables de entorno y se guardan solo como hash.
-USERS = {
-    "admin": {
-        "password_hash": generate_password_hash(os.getenv("DEMO_ADMIN_PASSWORD", "Admin123!")),
-        "role": "admin",
-        "name": "Administrador Fintech",
-    },
-    "cliente": {
-        "password_hash": generate_password_hash(os.getenv("DEMO_CLIENT_PASSWORD", "Cliente123!")),
-        "role": "cliente",
-        "name": "Cliente Demo",
-    },
-}
+# ---------------------------------------------------------------- Base de datos
+DB_CONNINFO = make_conninfo(
+    host=os.getenv("DB_HOST", "postgres"),
+    port=os.getenv("DB_PORT", "5432"),
+    dbname=os.getenv("POSTGRES_DB", "fintech"),
+    user=os.getenv("POSTGRES_USER", "fintech"),
+    password=os.getenv("POSTGRES_PASSWORD", ""),
+    connect_timeout=3,
+)
+pool = ConnectionPool(DB_CONNINFO, min_size=1, max_size=8, open=False)
+
+# Usuarios de demostración: las contraseñas vienen de .env y en la base se guarda solo el hash.
+DEMO_USERS = [
+    ("admin", os.getenv("DEMO_ADMIN_PASSWORD", "Admin123!"), "admin", "Administrador Fintech"),
+    ("cliente", os.getenv("DEMO_CLIENT_PASSWORD", "Cliente123!"), "cliente", "Cliente Demo"),
+]
+
+
+def _init_db():
+    """Espera a que PostgreSQL esté listo y crea/actualiza los usuarios demo."""
+    for attempt in range(1, 31):
+        try:
+            with psycopg.connect(DB_CONNINFO) as conn:
+                for username, password, role, name in DEMO_USERS:
+                    conn.execute(
+                        """INSERT INTO usuarios (username, password_hash, rol, nombre)
+                           VALUES (%s, %s, %s, %s)
+                           ON CONFLICT (username) DO UPDATE
+                           SET password_hash = EXCLUDED.password_hash,
+                               rol = EXCLUDED.rol, nombre = EXCLUDED.nombre""",
+                        (username, generate_password_hash(password), role, name),
+                    )
+            log.info("Base de datos lista: usuarios demo sincronizados")
+            break
+        except psycopg.Error as exc:
+            log.warning("PostgreSQL no disponible (intento %s/30): %s", attempt, exc)
+            time.sleep(2)
+    else:
+        raise RuntimeError("No se pudo conectar a PostgreSQL")
+    pool.open()
+
+
+def _get_user(username: str):
+    with pool.connection(timeout=5) as conn:
+        row = conn.execute(
+            "SELECT password_hash, rol, nombre FROM usuarios WHERE username = %s AND activo",
+            (username,),
+        ).fetchone()
+    if row is None:
+        return None
+    return {"password_hash": row[0], "role": row[1], "name": row[2]}
+
+
+def _audit_login(username: str, exitoso: bool, motivo: str):
+    try:
+        with pool.connection(timeout=5) as conn:
+            conn.execute(
+                "INSERT INTO intentos_login (username, ip, exitoso, motivo) VALUES (%s, %s, %s, %s)",
+                (username[:50], request.headers.get("X-Forwarded-For", request.remote_addr), exitoso, motivo),
+            )
+    except Exception as exc:  # noqa: BLE001 - la auditoría no debe tumbar el login
+        DB_ERRORS.labels(SERVICE_NAME).inc()
+        log.error("No se pudo registrar el intento de login: %s", exc)
+
+
+_init_db()
 
 
 def _error(status: int, message: str, **extra):
@@ -135,9 +195,16 @@ def login():
     username = str(data.get("username", ""))
     password = str(data.get("password", ""))
 
-    user = USERS.get(username)
+    try:
+        user = _get_user(username)
+    except Exception as exc:  # noqa: BLE001
+        DB_ERRORS.labels(SERVICE_NAME).inc()
+        log.error("Error consultando usuarios: %s", exc)
+        return _error(503, "Base de datos no disponible")
+
     if not user or not check_password_hash(user["password_hash"], password):
         LOGIN_FAILURES.labels(SERVICE_NAME, username if user else "desconocido").inc()
+        _audit_login(username, False, "clave_incorrecta" if user else "usuario_inexistente")
         log.warning("Login fallido para usuario=%r ip=%s", username, request.remote_addr)
         return _error(401, "Credenciales inválidas")
 
@@ -161,6 +228,7 @@ def login():
         "jti": uuid.uuid4().hex,
     }
     token = jwt.encode(claims, PRIVATE_KEY, algorithm="RS256", headers={"kid": KID})
+    _audit_login(username, True, "ok")
     log.info("Login exitoso usuario=%s rol=%s ttl=%ss", username, user["role"], ttl)
     return jsonify(access_token=token, token_type="Bearer", expires_in=ttl, role=user["role"])
 
@@ -208,7 +276,14 @@ def jwks():
 
 @app.get("/health")
 def health():
-    return jsonify(status="ok", service=SERVICE_NAME)
+    try:
+        with pool.connection(timeout=2) as conn:
+            conn.execute("SELECT 1")
+        db = "ok"
+    except Exception:  # noqa: BLE001
+        db = "error"
+    status = 200 if db == "ok" else 503
+    return jsonify(status="ok" if db == "ok" else "degradado", service=SERVICE_NAME, database=db), status
 
 
 @app.get("/metrics")
