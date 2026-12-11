@@ -1,0 +1,31 @@
+digraph G {
+  graph [rankdir=LR, fontname="Helvetica", fontsize=12, bgcolor="white", pad=0.4, nodesep=0.6, ranksep=0.9, splines=true, label="Arquitectura: Identidad JWT (RS256) + Observabilidad + Alertas a Telegram", labelloc=t, fontsize=18, labeljust=c];
+  node  [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=11, penwidth=1.4];
+  edge  [fontname="Helvetica", fontsize=9.5, penwidth=1.3];
+
+  user [label="Cliente / simulate.py\n(usuario o atacante)", fillcolor="#EEF2F7", color="#5B6B82"];
+  tg   [label="Telegram\nGrupo SRE/SecOps\n(Bot API)", fillcolor="#E3F2FD", color="#229ED9"];
+
+  subgraph cluster_aws {
+    label="AWS - Región us-east-1"; style="rounded,dashed"; color="#FF9900"; fontcolor="#C46F00"; fontsize=13;
+    subgraph cluster_sg {
+      label="Security Group: 22 (mi IP), 3000, 5000, 5001"; style="rounded"; color="#D13212"; fontcolor="#D13212"; fontsize=11;
+      subgraph cluster_ec2 {
+        label="EC2 Ubuntu 24.04 - Docker Compose (red interna)"; style="rounded,filled"; fillcolor="#FFF8EC"; color="#FF9900"; fontcolor="#7A4B00";
+        auth [label="auth-service :5000\nFlask + PyJWT\n/auth/login  /auth/verify\n/auth/public-key  /metrics", fillcolor="#E8F5E9", color="#2E7D32"];
+        api  [label="transactions-api :5001\n/api/pagos  /api/error\n/api/lento  /metrics\nvalida firma, exp, rol", fillcolor="#E8F5E9", color="#2E7D32"];
+        prom [label="Prometheus :9090\n(solo 127.0.0.1)\nscrape cada 5 s", fillcolor="#FDECEA", color="#E6522C"];
+        graf [label="Grafana OSS :3000\nDashboard (4 paneles)\nAlert rules + Contact point", fillcolor="#FFF3E0", color="#F46800"];
+      }
+    }
+  }
+
+  user -> auth [label="1. POST /auth/login\n(usuario, clave)", color="#2E7D32", fontcolor="#2E7D32"];
+  auth -> user [constraint=false, label="2. JWT RS256\n(sub, role, exp)", color="#2E7D32", fontcolor="#2E7D32", style=dashed];
+  user -> api  [label="3. Authorization: Bearer JWT\n200 OK / 401 / 403 / 500", color="#2E7D32", fontcolor="#2E7D32"];
+  api -> auth [constraint=false, label="llave pública\n(una vez)", style=dotted, color="#555555", fontcolor="#555555"];
+  auth -> prom [dir=back, label="GET /metrics", color="#E6522C", fontcolor="#E6522C"];
+  api -> prom [dir=back, label="GET /metrics", color="#E6522C", fontcolor="#E6522C"];
+  prom -> graf [dir=back, label="PromQL\ncada 10 s", color="#F46800", fontcolor="#F46800"];
+  graf -> tg   [label="4. Alerta FIRING / RESOLVED\n(> 5 errores 500/min, > 10 401-403/min)", color="#229ED9", fontcolor="#1A6FA0", penwidth=2];
+}

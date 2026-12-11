@@ -1,0 +1,114 @@
+apiVersion: 1
+groups:
+  - orgId: 1
+    name: incidentes-fintech
+    folder: Alertas Fintech
+    interval: 10s
+    rules:
+      # ------------------------------------------------------------ Alerta 1
+      - uid: alerta-operativa-500
+        title: "Incidente Operativo - Errores HTTP 500 en API"
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model:
+              refId: A
+              expr: 'sum(increase(http_requests_total{service="transactions-api",status="500"}[1m])) or vector(0)'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+          - refId: C
+            relativeTimeRange: { from: 0, to: 0 }
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { type: gt, params: [5] }
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        isPaused: false
+        labels:
+          severity: critical
+          tipo: disponibilidad
+          servicio: transactions-api
+        annotations:
+          summary: "La API de Transacciones registra más de 5 errores HTTP 500 en 1 minuto"
+          umbral: "> 5 errores 500 / 1 min"
+
+      # ------------------------------------------------------------ Alerta 1b (latencia)
+      - uid: alerta-operativa-latencia
+        title: "Incidente Operativo - Latencia p95 alta en API"
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model:
+              refId: A
+              expr: 'histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket{service="transactions-api"}[1m]))) or vector(0)'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+          - refId: C
+            relativeTimeRange: { from: 0, to: 0 }
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { type: gt, params: [2] }
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        isPaused: false
+        labels:
+          severity: critical
+          tipo: disponibilidad
+          servicio: transactions-api
+        annotations:
+          summary: "La latencia p95 de la API de Transacciones supera los 2 segundos"
+          umbral: "p95 > 2 s"
+
+      # ------------------------------------------------------------ Alerta 2
+      - uid: alerta-seguridad-401-403
+        title: "Incidente de Seguridad - Posible fuerza bruta (401/403)"
+        condition: C
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: prometheus
+            model:
+              refId: A
+              expr: 'sum(increase(http_requests_total{status=~"401|403"}[1m])) or vector(0)'
+              instant: true
+              range: false
+              intervalMs: 1000
+              maxDataPoints: 43200
+          - refId: C
+            relativeTimeRange: { from: 0, to: 0 }
+            datasourceUid: __expr__
+            model:
+              refId: C
+              type: threshold
+              expression: A
+              conditions:
+                - evaluator: { type: gt, params: [10] }
+        noDataState: OK
+        execErrState: Error
+        for: 0s
+        isPaused: false
+        labels:
+          severity: critical
+          tipo: seguridad
+          servicio: auth-service / transactions-api
+        annotations:
+          summary: "Más de 10 respuestas 401/403 en 1 minuto: posible fuerza bruta o tokens manipulados"
+          umbral: "> 10 respuestas 401/403 / 1 min"

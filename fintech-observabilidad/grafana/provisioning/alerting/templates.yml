@@ -1,0 +1,16 @@
+apiVersion: 1
+templates:
+  - orgId: 1
+    name: telegram.incidente
+    template: |
+      {{ define "telegram.incidente" }}{{ range .Alerts }}{{ if eq .Status "firing" }}🚨 <b>INCIDENTE ACTIVO (FIRING)</b>{{ else }}✅ <b>INCIDENTE RESUELTO (RESOLVED)</b>{{ end }}
+      <b>Incidente:</b> {{ .Labels.alertname }}
+      <b>Severidad:</b> {{ .Labels.severity }}
+      <b>Tipo:</b> {{ .Labels.tipo }}
+      <b>Servicio afectado:</b> {{ .Labels.servicio }}
+      <b>Valor alcanzado:</b> {{ index .Values "A" }} (umbral: {{ .Annotations.umbral }})
+      <b>Descripción:</b> {{ .Annotations.summary }}
+      <b>Inicio:</b> {{ .StartsAt.Format "2006-01-02 15:04:05 MST" }}{{ if eq .Status "resolved" }}
+      <b>Fin:</b> {{ .EndsAt.Format "2006-01-02 15:04:05 MST" }}{{ end }}
+
+      {{ end }}{{ end }}
