@@ -66,7 +66,7 @@ Corre como un contenedor más dentro de la EC2 (`postgres:16-alpine`). No se pub
 
 **Métricas** (`/metrics`, formato Prometheus): `http_requests_total{service,method,endpoint,status}`, `http_request_duration_seconds` (histograma), `auth_login_failures_total` y `auth_token_rejections_total{reason}`.
 
-## Alertas (provisionadas automáticamente en Grafana)
+## Alertas en Grafana
 
 | Alerta | Consulta PromQL | Umbral |
 |---|---|---|
@@ -74,7 +74,13 @@ Corre como un contenedor más dentro de la EC2 (`postgres:16-alpine`). No se pub
 | 1b. Latencia p95 (extra) | `histogram_quantile(0.95, sum by (le)(rate(http_request_duration_seconds_bucket{service="transactions-api"}[1m])))` | > 2 s |
 | **2. Incidente de Seguridad (401/403)** | `sum(increase(http_requests_total{status=~"401\|403"}[1m]))` | > 10 en 1 min |
 
-Se evalúan cada 10 s y van al contact point `telegram-sre` mediante la notification policy (`severity=critical`). El mensaje personalizado (`grafana/provisioning/alerting/templates.yml`) incluye el estado (FIRING/RESOLVED), el nombre del incidente, la severidad, el tipo, el servicio afectado, el valor alcanzado y el umbral, la descripción y la hora de inicio y fin.
+Las **reglas** (`rules.yml`) y la **plantilla del mensaje** (`templates.yml`) se cargan automáticamente desde `grafana/provisioning/alerting/`. Se evalúan cada 10 s.
+
+El **contact point de Telegram** y la **notification policy** se configuran a mano en la interfaz de Grafana (ver paso 4). En `grafana/referencia/` quedan como referencia los YAML equivalentes. No se provisionan porque Grafana 11.2 lee el Chat ID del `.env` como número y no arranca ("cannot unmarshal number into ... chatid of type string").
+
+**Nota:** después de prender la EC2 o reiniciar los contenedores, corre la simulación una vez "de calentamiento" antes de tomar evidencias. Los contadores `http_requests_total{status="401"|"403"}` solo existen desde la primera respuesta con ese código. Si el primer ataque ocurre entero entre dos lecturas de Prometheus, `increase()` no cuenta lo que pasó antes de la primera lectura, y la Alerta 2 puede no dispararse en esa primera corrida.
+
+El mensaje personalizado (`grafana/provisioning/alerting/templates.yml`) incluye el estado (FIRING/RESOLVED), el nombre del incidente, la severidad, el tipo, el servicio afectado, el valor alcanzado y el umbral, la descripción y la hora de inicio y fin.
 
 ---
 
@@ -120,9 +126,15 @@ Para ver Prometheus sin exponerlo: `ssh -i mi-llave.pem -L 9090:localhost:9090 u
 ### 4. Revisar Grafana
 1. Entra con `GRAFANA_ADMIN_USER` y `GRAFANA_ADMIN_PASSWORD`.
 2. **Dashboards → Fintech → "Fintech - Identidad y Transacciones"** muestra la tasa de peticiones, los errores 401/403, los errores 500 y la latencia p50/p95/p99.
-3. **Alerting → Contact points → telegram-sre → Edit → Test**. Debe llegar el mensaje de prueba al grupo (📸 captura).
-4. **Alerting → Alert rules** muestra las 3 reglas en estado *Normal* (📸 captura).
-5. **Alerting → Notification policies** muestra la política por defecto apuntando a `telegram-sre` (📸 captura).
+3. **Alerting → Contact points → + Add contact point**:
+   - Name: `telegram-sre`; Integration: **Telegram**; BOT API Token y Chat ID (con el `-`).
+   - *Optional Telegram settings → Edit Message*: elige la plantilla `telegram.incidente`.
+   - Parse Mode: **HTML**.
+   - **Test** (debe llegar el mensaje al grupo, 📸 captura) y luego **Save contact point**.
+4. **Alerting → Notification policies → Default policy → ⋯ → Edit**:
+   - Contact point: `telegram-sre`.
+   - Timing options: Group wait `5s`, Group interval `30s`, Repeat interval `1h` (📸 captura).
+5. **Alerting → Alert rules** muestra las 3 reglas en estado *Normal* (📸 captura).
 
 ### 5. Simular los incidentes
 Desde tu PC (Python 3, sin librerías extra) o desde la propia EC2:
