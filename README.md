@@ -4,7 +4,7 @@ Servicio de Identidad propio con **JWT firmado RS256** que protege una **API de 
 
 ## Arquitectura
 
-![Arquitectura](docs/arquitectura.png)
+![Arquitectura](fintech-observabilidad/docs/arquitectura.png)
 
 ```mermaid
 flowchart LR
