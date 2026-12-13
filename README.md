@@ -76,7 +76,7 @@ Corre como un contenedor más dentro de la EC2 (`postgres:16-alpine`). No se pub
 
 Las **reglas** (`rules.yml`) y la **plantilla del mensaje** (`templates.yml`) se cargan automáticamente desde `grafana/provisioning/alerting/`. Se evalúan cada 10 s.
 
-El **contact point de Telegram** y la **notification policy** se configuran a mano en la interfaz de Grafana (ver paso 4). En `grafana/referencia/` quedan como referencia los YAML equivalentes. No se provisionan porque Grafana 11.2 lee el Chat ID del `.env` como número y no arranca ("cannot unmarshal number into ... chatid of type string").
+
 
 **Nota:** después de prender la EC2 o reiniciar los contenedores, corre la simulación una vez "de calentamiento" antes de tomar evidencias. Los contadores `http_requests_total{status="401"|"403"}` solo existen desde la primera respuesta con ese código. Si el primer ataque ocurre entero entre dos lecturas de Prometheus, `increase()` no cuenta lo que pasó antes de la primera lectura, y la Alerta 2 puede no dispararse en esa primera corrida.
 
@@ -114,9 +114,9 @@ El mensaje personalizado (`grafana/provisioning/alerting/templates.yml`) incluye
 ### 3. Desplegar
 ```bash
 ssh -i mi-llave.pem ubuntu@<IP_PUBLICA>
-git clone https://github.com/<tu-usuario>/<tu-repo>.git fintech && cd fintech
+git clone https://github.com/<tu-usuario>/<tu-repo>.fintech-observabilidad.git fintech && cd fintech/fintech-observabilidad
 bash scripts/setup-ec2.sh      # instala Docker y crea .env; la primera vez se detiene
-nano .env                      # pon las claves (incluida POSTGRES_PASSWORD), TELEGRAM_BOT_TOKEN y TELEGRAM_CHAT_ID
+nano .env                      # pon las claves (incluida POSTGRES_PASSWORD TELEGRAM_BOT_TOKEN y TELEGRAM_CHAT_ID
 bash scripts/setup-ec2.sh      # genera las llaves RSA y levanta los 5 contenedores
 ```
 Para verificar: `curl http://localhost:5000/health` y `curl http://localhost:5001/health`. Ambos deben responder `"database": "ok"`. Grafana queda en `http://<IP_PUBLICA>:3000`.
