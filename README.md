@@ -114,9 +114,7 @@ El mensaje personalizado (`grafana/provisioning/alerting/templates.yml`) incluye
 ### 3. Desplegar
 ```bash
 ssh -i mi-llave.pem ubuntu@<IP_PUBLICA>
-
 git clone https://github.com/<tu-usuario>/<tu-repo>.fintech-observabilidad.git fintech && cd fintech/fintech-observabilidad
-
 bash scripts/setup-ec2.sh      # instala Docker y crea .env; la primera vez se detiene
 nano .env                      # pon las claves
 bash scripts/setup-ec2.sh      # genera las llaves RSA y levanta los 5 contenedores
