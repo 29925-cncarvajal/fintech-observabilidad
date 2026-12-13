@@ -22,7 +22,7 @@ if [ ! -f .env ]; then
   cp .env.example .env
   echo ""
   echo "!! Se creó .env a partir de .env.example."
-  echo "!! Edítalo con:  nano .env   (claves y datos de Telegram) y vuelve a ejecutar este script."
+  echo "!! Edítalo con:  nano .env   (claves) y vuelve a ejecutar este script."
   exit 1
 fi
 
